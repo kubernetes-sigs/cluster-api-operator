@@ -439,7 +439,9 @@ func (p *PhaseReconciler) ApplyFromCache(ctx context.Context) (*Result, error) {
 
 	secret := &corev1.Secret{}
 	if err := p.ctrlClient.Get(ctx, client.ObjectKey{Name: ProviderCacheName(p.provider), Namespace: p.provider.GetNamespace()}, secret); apierrors.IsNotFound(err) {
-		// secret does not exist, nothing to apply
+		// secret does not exist, nothing to apply. A hash left from another version must not match again.
+		delete(p.provider.GetAnnotations(), appliedSpecHashAnnotation)
+
 		return &Result{}, nil
 	} else if err != nil {
 		return &Result{}, fmt.Errorf("failed to get provider cache: %w", err)
@@ -469,6 +471,10 @@ func (p *PhaseReconciler) ApplyFromCache(ctx context.Context) (*Result, error) {
 	cacheHash := fmt.Sprintf("%x", hash.Sum(nil))
 	if secret.GetAnnotations()[appliedSpecHashAnnotation] != cacheHash || p.provider.GetAnnotations()[appliedSpecHashAnnotation] != cacheHash {
 		log.Info("Provider or cache state has changed", "cacheHash", cacheHash, "providerHash", secret.GetAnnotations()[appliedSpecHashAnnotation])
+
+		// Only a full pass that reaches Finalize makes the cache valid again, so a refused or failed change
+		// that is reverted cannot match the old cache.
+		delete(p.provider.GetAnnotations(), appliedSpecHashAnnotation)
 
 		return &Result{}, nil
 	}
