@@ -987,6 +987,85 @@ func setupScheme() *runtime.Scheme {
 	return scheme
 }
 
+func TestProviderInstalledAfterUpgrade(t *testing.T) {
+	g := NewWithT(t)
+
+	ns, err := env.CreateNamespace(ctx, "test-installed-after-upgrade")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	const nextVersion = "v1.14.1"
+
+	configMap := func(version string) *corev1.ConfigMap {
+		cm := dummyConfigMap(ns.Name)
+		cm.Name = version
+		cm.Labels = map[string]string{"test": version}
+
+		return cm
+	}
+
+	fetchConfig := func(version string) *operatorv1.FetchConfiguration {
+		return &operatorv1.FetchConfiguration{
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"test": version},
+			},
+		}
+	}
+
+	provider := &operatorv1.CoreProvider{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-api",
+			Namespace: ns.Name,
+		},
+		Spec: operatorv1.CoreProviderSpec{
+			ProviderSpec: operatorv1.ProviderSpec{
+				Version:     testCurrentVersion,
+				FetchConfig: fetchConfig(testCurrentVersion),
+			},
+		},
+	}
+
+	g.Expect(env.CreateAndWait(ctx, configMap(testCurrentVersion))).To(Succeed())
+	g.Expect(env.CreateAndWait(ctx, configMap(nextVersion))).To(Succeed())
+	g.Expect(env.CreateAndWait(ctx, provider)).To(Succeed())
+
+	defer func() {
+		g.Expect(env.CleanupAndWait(ctx, provider, configMap(testCurrentVersion), configMap(nextVersion))).To(Succeed())
+		g.Expect(env.Cleanup(ctx, ns)).To(Succeed())
+	}()
+
+	installedAt := func(version string) func() bool {
+		return func() bool {
+			if err := env.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+				return false
+			}
+
+			installed := conditions.Get(provider, operatorv1.ProviderInstalledCondition)
+
+			return ptr.Deref(provider.Status.InstalledVersion, "") == version &&
+				installed != nil && installed.Status == metav1.ConditionTrue &&
+				installed.ObservedGeneration == provider.GetGeneration()
+		}
+	}
+
+	g.Eventually(installedAt(testCurrentVersion), timeout).Should(BeTrue())
+
+	t.Log("Upgrading the provider to", nextVersion)
+	g.Eventually(func() error {
+		if err := env.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+			return err
+		}
+
+		provider.Spec.Version = nextVersion
+		// Each version has its own selector so the hash covers one ConfigMap.
+		provider.Spec.FetchConfig = fetchConfig(nextVersion)
+
+		return env.Update(ctx, provider)
+	}, timeout).Should(Succeed())
+
+	g.Eventually(installedAt(nextVersion), timeout).Should(BeTrue())
+	g.Expect(conditions.IsTrue(provider, operatorv1.ProviderUpgradedCondition)).To(BeTrue())
+}
+
 func TestReconcile_PhasesExecuteSequentially(t *testing.T) {
 	g := NewWithT(t)
 

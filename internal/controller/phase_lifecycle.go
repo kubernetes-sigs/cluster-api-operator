@@ -75,15 +75,13 @@ func (p *PhaseReconciler) Upgrade(ctx context.Context) (*Result, error) {
 		Message: "Provider upgraded successfully",
 	})
 
-	if installedCondition := conditions.Get(p.provider, operatorv1.ProviderInstalledCondition); installedCondition == nil || installedCondition.Status != metav1.ConditionTrue {
-		// ProviderInstalled can be set to False by earlier phases when manifests cannot be fetched during an upgrade and needs to be set back to true once the upgrade succeeds
-		conditions.Set(p.provider, metav1.Condition{
-			Type:    operatorv1.ProviderInstalledCondition,
-			Status:  metav1.ConditionTrue,
-			Reason:  "ProviderInstalled",
-			Message: "Provider installed successfully",
-		})
-	}
+	// Install is skipped after an upgrade, so keep ProviderInstalled current here.
+	conditions.Set(p.provider, metav1.Condition{
+		Type:    operatorv1.ProviderInstalledCondition,
+		Status:  metav1.ConditionTrue,
+		Reason:  "ProviderInstalled",
+		Message: "Provider installed successfully",
+	})
 
 	return &Result{}, nil
 }
