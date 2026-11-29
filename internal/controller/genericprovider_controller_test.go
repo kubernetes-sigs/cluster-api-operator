@@ -526,6 +526,181 @@ releaseSeries:
 	}
 }
 
+func TestProviderConditionsAfterRevertedVersion(t *testing.T) {
+	g := NewWithT(t)
+
+	ns, err := env.CreateNamespace(ctx, "test-reverted-version")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	provider := &operatorv1.CoreProvider{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-api",
+			Namespace: ns.Name,
+		},
+		Spec: operatorv1.CoreProviderSpec{
+			ProviderSpec: operatorv1.ProviderSpec{
+				Version: testCurrentVersion,
+			},
+		},
+	}
+
+	insertDummyConfig(provider)
+
+	g.Expect(env.CreateAndWait(ctx, dummyConfigMap(ns.Name))).To(Succeed())
+	g.Expect(env.CreateAndWait(ctx, provider)).To(Succeed())
+
+	defer func() {
+		g.Expect(env.CleanupAndWait(ctx, provider, dummyConfigMap(ns.Name))).To(Succeed())
+		g.Expect(env.Cleanup(ctx, ns)).To(Succeed())
+	}()
+
+	setVersion := func(version string) {
+		g.Eventually(func() error {
+			if err := env.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+				return err
+			}
+
+			provider.Spec.Version = version
+
+			return env.Update(ctx, provider)
+		}, timeout).Should(Succeed())
+	}
+
+	conditionsCurrent := func() bool {
+		if err := env.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+			return false
+		}
+
+		for _, conditionType := range []string{operatorv1.PreflightCheckCondition, operatorv1.ProviderInstalledCondition} {
+			condition := conditions.Get(provider, conditionType)
+			if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != provider.GetGeneration() {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	g.Eventually(conditionsCurrent, timeout).Should(BeTrue())
+
+	t.Log("Setting a version that has no manifests")
+	setVersion("v1.14.7")
+
+	g.Eventually(func() bool {
+		if err := env.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+			return false
+		}
+
+		return conditions.IsFalse(provider, operatorv1.ProviderInstalledCondition)
+	}, timeout).Should(BeTrue())
+
+	t.Log("Reverting the version, which matches the cache again")
+	setVersion(testCurrentVersion)
+
+	g.Eventually(conditionsCurrent, timeout).Should(BeTrue())
+}
+
+func TestProviderPreflightAfterRevertedDowngradeWithCoreProviderNotReady(t *testing.T) {
+	g := NewWithT(t)
+
+	ns, err := env.CreateNamespace(ctx, "test-reverted-downgrade")
+	g.Expect(err).ToNot(HaveOccurred())
+
+	coreProvider := &operatorv1.CoreProvider{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cluster-api",
+			Namespace: ns.Name,
+		},
+		Spec: operatorv1.CoreProviderSpec{
+			ProviderSpec: operatorv1.ProviderSpec{
+				Version: testCurrentVersion,
+			},
+		},
+	}
+	infrastructureProvider := &operatorv1.InfrastructureProvider{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vsphere",
+			Namespace: ns.Name,
+		},
+		Spec: operatorv1.InfrastructureProviderSpec{
+			ProviderSpec: operatorv1.ProviderSpec{
+				Version: testCurrentVersion,
+			},
+		},
+	}
+
+	g.Expect(env.CreateAndWait(ctx, dummyConfigMap(ns.Name))).To(Succeed())
+
+	for _, p := range []genericprovider.GenericProvider{coreProvider, infrastructureProvider} {
+		insertDummyConfig(p)
+		g.Expect(env.CreateAndWait(ctx, p)).To(Succeed())
+	}
+
+	defer func() {
+		g.Expect(env.CleanupAndWait(ctx, coreProvider, infrastructureProvider, dummyConfigMap(ns.Name))).To(Succeed())
+		g.Expect(env.Cleanup(ctx, ns)).To(Succeed())
+	}()
+
+	setCoreProviderReady := func(status metav1.ConditionStatus) {
+		g.Eventually(func() error {
+			if err := env.Get(ctx, client.ObjectKeyFromObject(coreProvider), coreProvider); err != nil {
+				return err
+			}
+
+			patchHelper, err := patch.NewHelper(coreProvider, env)
+			if err != nil {
+				return err
+			}
+
+			conditions.Set(coreProvider, metav1.Condition{
+				Type:   clusterv1.ReadyCondition,
+				Status: status,
+				Reason: "Test",
+			})
+
+			return patchHelper.Patch(ctx, coreProvider)
+		}, timeout).Should(Succeed())
+	}
+
+	setVersion := func(version string) {
+		g.Eventually(func() error {
+			if err := env.Get(ctx, client.ObjectKeyFromObject(infrastructureProvider), infrastructureProvider); err != nil {
+				return err
+			}
+
+			infrastructureProvider.Spec.Version = version
+
+			return env.Update(ctx, infrastructureProvider)
+		}, timeout).Should(Succeed())
+	}
+
+	preflightAt := func(reason string) func() bool {
+		return func() bool {
+			if err := env.Get(ctx, client.ObjectKeyFromObject(infrastructureProvider), infrastructureProvider); err != nil {
+				return false
+			}
+
+			condition := conditions.Get(infrastructureProvider, operatorv1.PreflightCheckCondition)
+
+			return condition != nil && condition.Reason == reason && condition.ObservedGeneration == infrastructureProvider.GetGeneration()
+		}
+	}
+
+	setCoreProviderReady(metav1.ConditionTrue)
+	g.Eventually(preflightAt(preflightChecksPassedReason), timeout).Should(BeTrue())
+
+	t.Log("Downgrading the provider, which the preflight checks refuse")
+	setVersion("v1.13.0")
+	g.Eventually(preflightAt(operatorv1.UnsupportedProviderDowngradeReason), timeout).Should(BeTrue())
+
+	// The cached spec passed the preflight checks once, but the CoreProvider is no longer ready.
+	setCoreProviderReady(metav1.ConditionFalse)
+
+	t.Log("Reverting the version while the CoreProvider is not ready")
+	setVersion(testCurrentVersion)
+	g.Eventually(preflightAt(operatorv1.WaitingForCoreProviderReadyReason), timeout).Should(BeTrue())
+}
+
 func TestProviderShouldNotBeInstalledWhenCoreProviderNotReady(t *testing.T) {
 	g := NewGomegaWithT(t)
 	coreProvider := &operatorv1.CoreProvider{
@@ -858,7 +1033,7 @@ func TestProviderSpecChanges(t *testing.T) {
 			expectHashChange: true,
 		},
 		{
-			name:        "upgrade to a non-existent version, hash annotation unchanged",
+			name:        "upgrade to a non-existent version, hash annotation is cleared",
 			expectError: true,
 			spec: operatorv1.ProviderSpec{
 				Version: testCurrentVersion,
@@ -955,7 +1130,7 @@ func TestProviderSpecChanges(t *testing.T) {
 					return s == currentHash
 				}), timeout).Should(BeEquivalentTo(true))
 			} else {
-				g.Eventually(generateExpectedResultChecker(provider, metav1.ConditionFalse, func(s string) bool { return s == currentHash }), timeout).Should(BeEquivalentTo(true))
+				g.Eventually(generateExpectedResultChecker(provider, metav1.ConditionFalse, func(s string) bool { return s == "" }), timeout).Should(BeEquivalentTo(true))
 			}
 		})
 	}
@@ -967,7 +1142,7 @@ func generateExpectedResultChecker(provider genericprovider.GenericProvider, con
 			return false
 		}
 
-		// In case of error we don't want the spec annotation to be updated
+		// In case of error the spec annotation is cleared, so that the old cache cannot match again
 		if !hashCheck(provider.GetAnnotations()[appliedSpecHashAnnotation]) {
 			return false
 		}

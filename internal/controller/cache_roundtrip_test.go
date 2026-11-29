@@ -62,6 +62,9 @@ func TestApplyFromCache_NoCacheSecret(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "cluster-api",
 			Namespace: ns.Name,
+			Annotations: map[string]string{
+				appliedSpecHashAnnotation: "hash-of-another-version",
+			},
 		},
 		TypeMeta: metav1.TypeMeta{
 			Kind:       "CoreProvider",
@@ -87,6 +90,7 @@ func TestApplyFromCache_NoCacheSecret(t *testing.T) {
 	result, err := p.ApplyFromCache(ctx)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.Completed).To(BeFalse(), "should not complete when no cache exists")
+	g.Expect(provider.GetAnnotations()).ToNot(HaveKey(appliedSpecHashAnnotation), "a hash from another version must not stay")
 }
 
 func TestApplyFromCache_HashMismatchSkips(t *testing.T) {
@@ -148,6 +152,7 @@ func TestApplyFromCache_HashMismatchSkips(t *testing.T) {
 	result, err := p.ApplyFromCache(ctx)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(result.Completed).To(BeFalse(), "should skip when hash doesn't match")
+	g.Expect(provider.GetAnnotations()).ToNot(HaveKey(appliedSpecHashAnnotation), "a stale hash must be cleared")
 }
 
 func TestApplyManifestsFromData_Uncompressed(t *testing.T) {
