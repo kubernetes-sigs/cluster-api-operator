@@ -200,8 +200,11 @@ func customizeManagerContainer(mSpec *operatorv1.ManagerSpec, c *corev1.Containe
 	// ControllerManagerConfigurationSpec fields
 	if mSpec.Controller != nil {
 		// TODO can't find an arg for CacheSyncTimeout
+		// Provider managers register concurrency flags by Kind, while keys may be a
+		// bare Kind or a GroupKind.String() value such as "Cluster.cluster.x-k8s.io".
 		for k, v := range mSpec.Controller.GroupKindConcurrency {
-			c.Args = setArgs(c.Args, "--"+strings.ToLower(k)+"-concurrency", fmt.Sprint(v))
+			kind, _, _ := strings.Cut(k, ".")
+			c.Args = setArgs(c.Args, "--"+strings.ToLower(kind)+"-concurrency", fmt.Sprint(v))
 		}
 	}
 
