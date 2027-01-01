@@ -986,3 +986,53 @@ func TestAdditiveFeatureGates(t *testing.T) {
 		t.Errorf("Feature gates not merged correctly.\nGot: %v\nWant: %v", actualGates, expectedGates)
 	}
 }
+
+func TestCustomizeManagerContainerGroupKindConcurrency(t *testing.T) {
+	tests := []struct {
+		name        string
+		key         string
+		concurrency int
+		want        string
+	}{
+		{
+			name:        "bare kind",
+			key:         "machine",
+			concurrency: 2,
+			want:        "--machine-concurrency=2",
+		},
+		{
+			name:        "kind with core API group",
+			key:         "Cluster.cluster.x-k8s.io",
+			concurrency: 5,
+			want:        "--cluster-concurrency=5",
+		},
+		{
+			name:        "kind with built-in API group",
+			key:         "ReplicaSet.apps",
+			concurrency: 3,
+			want:        "--replicaset-concurrency=3",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			container := &corev1.Container{}
+			managerSpec := &operatorv1.ManagerSpec{
+				Verbosity: defaultVerbosity,
+				ControllerManagerConfiguration: operatorv1.ControllerManagerConfiguration{
+					Controller: &operatorv1.ControllerConfigurationSpec{
+						GroupKindConcurrency: map[string]int{tt.key: tt.concurrency},
+					},
+				},
+			}
+
+			if err := customizeManagerContainer(managerSpec, container); err != nil {
+				t.Fatalf("customizeManagerContainer() error = %v", err)
+			}
+
+			if diff := cmp.Diff([]string{tt.want}, container.Args); diff != "" {
+				t.Errorf("unexpected container args (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
